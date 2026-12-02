@@ -19,43 +19,43 @@ torch.manual_seed(1337)
 # MODEL
 # =====================================================================
 
-class Head(nn.Module):
-    """One head of causal self-attention."""
+class Attention(nn.Module):
+    """Causal multi-head self-attention with RoPE. All heads computed at once."""
 
-    def __init__(self, head_size):
+    def __init__(self):
         super().__init__()
-        self.query = nn.Linear(n_embd, head_size, bias=False)  # "what am I looking for?"
-        self.key = nn.Linear(n_embd, head_size, bias=False)    # "what do I contain?"
-        self.value = nn.Linear(n_embd, head_size, bias=False)  # "what I pass on"
-        # Lower-triangular mask: a token may only look at itself and earlier tokens
-        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)))
+        self.wq = nn.Linear(n_embd, n_embd, bias=False)  # queries for all heads together
+        self.wk = nn.Linear(n_embd, n_embd, bias=False)  # keys
+        self.wv = nn.Linear(n_embd, n_embd, bias=False)  # values
+        self.wo = nn.Linear(n_embd, n_embd, bias=False)  # output projection
+        # Causal mask. persistent=False: not part of the checkpoint, so loading won't expect it
+        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size)), persistent=False)
 
-    def forward(self, x):
+    def forward(self, x, cos, sin):
         B, T, C = x.shape
-        q = self.query(x)  # (B, T, hs)
-        k = self.key(x)    # (B, T, hs)
-        v = self.value(x)  # (B, T, hs)
+        hs = C // n_head  # head size: 48
 
-        # Attention scores: how much each token attends to each other token.
-        # Scaled by 1/sqrt(hs) so softmax doesn't saturate
-        wei = q @ k.transpose(-2, -1) * k.shape[-1] ** -0.5           # (B, T, T)
-        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))  # hide the future
-        wei = F.softmax(wei, dim=-1)                                   # each row sums to 1
+        # Project, then split the 288 numbers into 6 heads of 48
+        q = self.wq(x).view(B, T, n_head, hs)  # (B, T, H, hs)
+        k = self.wk(x).view(B, T, n_head, hs)
+        v = self.wv(x).view(B, T, n_head, hs)
 
-        return wei @ v  # weighted sum of the values: (B, T, hs)
+        # Rotate queries and keys by their position (not the values)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
 
+        # Move heads forward, so each head is handled like a separate batch entry
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)  # (B, H, T, hs)
 
-class MultiHeadAttention(nn.Module):
-    """Several heads in parallel, outputs concatenated and projected back to n_embd."""
+        # The same attention as in the GPT, for all heads in parallel
+        wei = q @ k.transpose(-2, -1) * hs ** -0.5                      # (B, H, T, T)
+        wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf'))   # hide the future
+        wei = F.softmax(wei, dim=-1)
+        out = wei @ v                                                   # (B, H, T, hs)
 
-    def __init__(self, num_heads, head_size):
-        super().__init__()
-        self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
-        self.proj = nn.Linear(num_heads * head_size, n_embd)
-
-    def forward(self, x):
-        out = torch.cat([h(x) for h in self.heads], dim=-1)  # (B, T, n_embd)
-        return self.proj(out)
+        # Merge the heads back into one vector per token
+        out = out.transpose(1, 2).contiguous().view(B, T, C)            # (B, T, C)
+        return self.wo(out)
 
 
 class FeedForward(nn.Module):
@@ -129,6 +129,28 @@ class GPT(nn.Module):
             idx_next = torch.multinomial(probs, num_samples=1)
             idx = torch.cat((idx, idx_next), dim=1)
         return idx
+    
+def precompute_rope(head_size, max_len, theta=10000.0):
+    """Cos and sin of the rotation angle for every position and every pair."""
+    i = torch.arange(0, head_size, 2).float()       # 0, 2, 4, ..., 46
+    freqs = 1.0 / (theta ** (i / head_size))        # rotation speed per pair: (hs/2,)
+    pos = torch.arange(max_len).float()             # 0, 1, ..., max_len-1
+    angles = torch.outer(pos, freqs)                # angle = position * speed: (max_len, hs/2)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(x, cos, sin):
+    """Rotate each pair of neighboring numbers (0,1), (2,3), ... by its angle.
+    x: (B, T, n_head, head_size), cos/sin: (max_len, head_size/2)"""
+    T = x.shape[1]
+    x1 = x[..., 0::2]                     # first number of each pair:  (B, T, H, hs/2)
+    x2 = x[..., 1::2]                     # second number of each pair: (B, T, H, hs/2)
+    cos = cos[:T][None, :, None, :]       # (1, T, 1, hs/2), broadcasts over batch and heads
+    sin = sin[:T][None, :, None, :]
+    out1 = x1 * cos - x2 * sin            # the 2D rotation formula from above
+    out2 = x1 * sin + x2 * cos
+    return torch.stack([out1, out2], dim=-1).flatten(-2)  # put the pairs back together: (B, T, H, hs)
+
 
 
 # =====================================================================
