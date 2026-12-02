@@ -152,9 +152,10 @@ class Llama(nn.Module):
         for _ in range(max_new_tokens):
             idx_cond = idx[:, -block_size:]   # RoPE tables and mask cover block_size positions
             logits = self(idx_cond)
-            logits = logits[:, -1, :]
-            probs = F.softmax(logits, dim=-1)
-            idx_next = torch.multinomial(probs, num_samples=1)
+            logits = logits[:, -1, :]                                # only the last position predicts the next token
+            idx_next = torch.argmax(logits, dim=-1, keepdim=True)    # greedy: always the most likely token (deterministic)
+            if idx_next.item() == sp.bos_id():                       # BOS = start of a new story, so this one is over
+                break
             idx = torch.cat((idx, idx_next), dim=1)
         return idx
 
@@ -174,7 +175,7 @@ print(f'{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters, devi
 prompt = 'Once upon a time'
 ids = [sp.bos_id()] + sp.encode(prompt)                        # BOS + prompt as token IDs
 idx = torch.tensor([ids], dtype=torch.long, device=device)     # shape (1, T)
-out = model.generate(idx, max_new_tokens=200)
+out = model.generate(idx, max_new_tokens=250)
 print(sp.decode(out[0].tolist()))
 
 
