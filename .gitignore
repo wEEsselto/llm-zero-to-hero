@@ -13,3 +13,5 @@ graphs/
 
 # model checkpoints
 *.pt
+
+tokenizer.model
