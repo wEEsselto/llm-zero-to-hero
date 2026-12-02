@@ -59,19 +59,17 @@ class MultiHeadAttention(nn.Module):
 
 
 class FeedForward(nn.Module):
-    """Per-token MLP: each token 'thinks' on its own after attention. 4x wider inside."""
+    """SwiGLU: two parallel up-projections, one gates the other, then project back down."""
 
     def __init__(self):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(n_embd, 4 * n_embd),
-            nn.ReLU(),
-            nn.Linear(4 * n_embd, n_embd),
-        )
+        self.w1 = nn.Linear(n_embd, n_hidden, bias=False)  # up, goes through SiLU (the gate)
+        self.w3 = nn.Linear(n_embd, n_hidden, bias=False)  # up, the values being gated
+        self.w2 = nn.Linear(n_hidden, n_embd, bias=False)  # down, back to n_embd
 
     def forward(self, x):
-        return self.net(x)
-
+        x= self.w2(F.silu(self.w1(x)) * self.w3(x))  # (B, T, n_embd)
+        return x
 
 class Block(nn.Module):
     """Transformer block: communication (attention), then computation (feed-forward).
