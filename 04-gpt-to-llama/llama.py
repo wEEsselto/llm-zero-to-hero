@@ -88,6 +88,17 @@ class Block(nn.Module):
         x = x + self.attn(self.ln1(x))
         x = x + self.ffwd(self.ln2(x))
         return x
+    
+class RMSNorm(nn.Module):
+    """Normalize each token's vector by its root mean square, then scale."""
+
+    def __init__(self, n_embd):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(n_embd))  # learned scale, one per dimension
+
+    def forward(self, x):
+        rms = torch.sqrt((x**2).mean(-1, keepdim=True) + eps)  # one value per token: (B, T, 1)
+        return x / rms * self.weight
 
 
 class GPT(nn.Module):
@@ -125,7 +136,6 @@ class GPT(nn.Module):
 # =====================================================================
 # LOAD CHECKPOINT AND GENERATE
 # =====================================================================
-
-# TODO Part A2: load and inspect 04-gpt-to-llama/stories15M.pt
 # TODO Part C:  build the model and load the weights
 # TODO Part D:  tokenizer and generation
+
