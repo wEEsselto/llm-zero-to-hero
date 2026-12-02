@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
+from sentencepiece import SentencePieceProcessor
 
 # Model configuration
 vocab_size =32000
@@ -14,10 +15,45 @@ eps = 1e-5      # small constant in RMSNorm, avoids division by zero
 device = 'mps' if torch.backends.mps.is_available() else 'cpu'
 torch.manual_seed(1337)
 
+sp = SentencePieceProcessor(model_file='04-gpt-to-llama/tokenizer.model')
 
 # =====================================================================
 # MODEL
 # =====================================================================
+
+class RMSNorm(nn.Module):
+    """Normalize each token's vector by its root mean square, then scale."""
+
+    def __init__(self, n_embd):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(n_embd))  # learned scale, one per dimension
+
+    def forward(self, x):
+        rms = torch.sqrt((x**2).mean(-1, keepdim=True) + eps)  # one value per token: (B, T, 1)
+        return x / rms * self.weight
+    
+    
+def precompute_rope(head_size, max_len, theta=10000.0):
+    """Cos and sin of the rotation angle for every position and every pair."""
+    i = torch.arange(0, head_size, 2).float()       # 0, 2, 4, ..., 46
+    freqs = 1.0 / (theta ** (i / head_size))        # rotation speed per pair: (hs/2,)
+    pos = torch.arange(max_len).float()             # 0, 1, ..., max_len-1
+    angles = torch.outer(pos, freqs)                # angle = position * speed: (max_len, hs/2)
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(x, cos, sin):
+    """Rotate each pair of neighboring numbers (0,1), (2,3), ... by its angle.
+    x: (B, T, n_head, head_size), cos/sin: (max_len, head_size/2)"""
+    T = x.shape[1]
+    x1 = x[..., 0::2]                     # first number of each pair:  (B, T, H, hs/2)
+    x2 = x[..., 1::2]                     # second number of each pair: (B, T, H, hs/2)
+    cos = cos[:T][None, :, None, :]       # (1, T, 1, hs/2), broadcasts over batch and heads
+    sin = sin[:T][None, :, None, :]
+    out1 = x1 * cos - x2 * sin            # the 2D rotation formula from above
+    out2 = x1 * sin + x2 * cos
+    return torch.stack([out1, out2], dim=-1).flatten(-2)  # put the pairs back together: (B, T, H, hs)
+
 
 class Attention(nn.Module):
     """Causal multi-head self-attention with RoPE. All heads computed at once."""
@@ -72,90 +108,75 @@ class FeedForward(nn.Module):
         return x
 
 class Block(nn.Module):
-    """Transformer block: communication (attention), then computation (feed-forward).
-    Pre-norm with residual connections: x = x + sublayer(norm(x))"""
+    """Llama block: RMSNorm -> attention -> add, RMSNorm -> SwiGLU -> add."""
 
     def __init__(self):
         super().__init__()
-        self.ln1 = nn.LayerNorm(n_embd)
-        self.attn = MultiHeadAttention(n_head, n_embd // n_head)
-        self.ln2 = nn.LayerNorm(n_embd)
-        self.ffwd = FeedForward()
+        self.attention_norm = RMSNorm(n_embd)
+        self.attention = Attention()
+        self.ffn_norm = RMSNorm(n_embd)
+        self.feed_forward = FeedForward()
 
-    def forward(self, x):
-        x = x + self.attn(self.ln1(x))
-        x = x + self.ffwd(self.ln2(x))
+    def forward(self, x, cos, sin):
+        x = x + self.attention(self.attention_norm(x), cos, sin)
+        x = x + self.feed_forward(self.ffn_norm(x))
         return x
-    
-class RMSNorm(nn.Module):
-    """Normalize each token's vector by its root mean square, then scale."""
-
-    def __init__(self, n_embd):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(n_embd))  # learned scale, one per dimension
-
-    def forward(self, x):
-        rms = torch.sqrt((x**2).mean(-1, keepdim=True) + eps)  # one value per token: (B, T, 1)
-        return x / rms * self.weight
 
 
-class GPT(nn.Module):
+
+class Llama(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.token_embedding = nn.Embedding(vocab_size, n_embd)     # what the token is
-        self.position_embedding = nn.Embedding(block_size, n_embd)  # where it is
-        self.blocks = nn.Sequential(*[Block() for _ in range(n_layer)])
-        self.ln_f = nn.LayerNorm(n_embd)              # final norm
-        self.lm_head = nn.Linear(n_embd, vocab_size)  # one score per possible next token
+        self.tok_embeddings = nn.Embedding(vocab_size, n_embd)
+        self.layers = nn.ModuleList([Block() for _ in range(n_layer)])
+        self.norm = RMSNorm(n_embd)                                   # final norm
+        self.output = nn.Linear(n_embd, vocab_size, bias=False)
+
+        # Weight tying: embedding and output layer share one matrix
+        self.tok_embeddings.weight = self.output.weight
+
+        # RoPE tables, computed once. persistent=False: not part of the checkpoint
+        cos, sin = precompute_rope(n_embd // n_head, block_size)
+        self.register_buffer('rope_cos', cos, persistent=False)
+        self.register_buffer('rope_sin', sin, persistent=False)
 
     def forward(self, idx):
-        B, T = idx.shape
-        tok = self.token_embedding(idx)                                # (B, T, C)
-        pos = self.position_embedding(torch.arange(T, device=device))  # (T, C)
-        x = tok + pos                                                  # (B, T, C)
-        x = self.blocks(x)                                             # (B, T, C)
-        logits = self.lm_head(self.ln_f(x))                            # (B, T, vocab_size)
-        return logits
+        x = self.tok_embeddings(idx)                     # (B, T, C), no position embedding anymore
+        for layer in self.layers:
+            x = layer(x, self.rope_cos, self.rope_sin)   # (B, T, C)
+        return self.output(self.norm(x))                 # (B, T, vocab_size)
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens):
-        # The same sampling loop as in makemore: predict, sample, append, repeat
         for _ in range(max_new_tokens):
-            idx_cond = idx[:, -block_size:]          # position embedding only covers block_size
+            idx_cond = idx[:, -block_size:]   # RoPE tables and mask cover block_size positions
             logits = self(idx_cond)
-            logits = logits[:, -1, :]                # only the last position predicts the next token
+            logits = logits[:, -1, :]
             probs = F.softmax(logits, dim=-1)
             idx_next = torch.multinomial(probs, num_samples=1)
             idx = torch.cat((idx, idx_next), dim=1)
         return idx
-    
-def precompute_rope(head_size, max_len, theta=10000.0):
-    """Cos and sin of the rotation angle for every position and every pair."""
-    i = torch.arange(0, head_size, 2).float()       # 0, 2, 4, ..., 46
-    freqs = 1.0 / (theta ** (i / head_size))        # rotation speed per pair: (hs/2,)
-    pos = torch.arange(max_len).float()             # 0, 1, ..., max_len-1
-    angles = torch.outer(pos, freqs)                # angle = position * speed: (max_len, hs/2)
-    return torch.cos(angles), torch.sin(angles)
-
-
-def apply_rope(x, cos, sin):
-    """Rotate each pair of neighboring numbers (0,1), (2,3), ... by its angle.
-    x: (B, T, n_head, head_size), cos/sin: (max_len, head_size/2)"""
-    T = x.shape[1]
-    x1 = x[..., 0::2]                     # first number of each pair:  (B, T, H, hs/2)
-    x2 = x[..., 1::2]                     # second number of each pair: (B, T, H, hs/2)
-    cos = cos[:T][None, :, None, :]       # (1, T, 1, hs/2), broadcasts over batch and heads
-    sin = sin[:T][None, :, None, :]
-    out1 = x1 * cos - x2 * sin            # the 2D rotation formula from above
-    out2 = x1 * sin + x2 * cos
-    return torch.stack([out1, out2], dim=-1).flatten(-2)  # put the pairs back together: (B, T, H, hs)
 
 
 
 # =====================================================================
 # LOAD CHECKPOINT AND GENERATE
 # =====================================================================
-# TODO Part C:  build the model and load the weights
-# TODO Part D:  tokenizer and generation
+
+checkpoint = torch.load('04-gpt-to-llama/stories15M.pt', map_location='cpu', weights_only=False)
+model = Llama()
+model.load_state_dict(checkpoint['model'], strict=True)
+model = model.to(device)
+model.eval()
+print(f'{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters, device: {device}')
+
+prompt = 'Once upon a time'
+ids = [sp.bos_id()] + sp.encode(prompt)                        # BOS + prompt as token IDs
+idx = torch.tensor([ids], dtype=torch.long, device=device)     # shape (1, T)
+out = model.generate(idx, max_new_tokens=200)
+print(sp.decode(out[0].tolist()))
+
+
+
 
