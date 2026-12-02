@@ -178,6 +178,32 @@ idx = torch.tensor([ids], dtype=torch.long, device=device)     # shape (1, T)
 out = model.generate(idx, max_new_tokens=250)
 print(sp.decode(out[0].tolist()))
 
+# =====================================================================
+# STORE REFERENCE DATA FOR TINYINFER (see tiny-inference repo)
+# =====================================================================
 
+# Compute the reference on the CPU in float32, the same setting the C engine will use
+model = model.to('cpu')
+ref_idx = torch.tensor([ids], dtype=torch.long)                    # BOS + "Once upon a time": (1, T)
+
+with torch.no_grad():
+    x = model.tok_embeddings(ref_idx)                                  # (1, T, C)
+    layer0_out = model.layers[0](x, model.rope_cos, model.rope_sin)    # output of the first block: (1, T, C)
+    logits = model(ref_idx)[0, -1, :]                                  # scores for the next token: (vocab_size,)
+    greedy_ids = model.generate(ref_idx, max_new_tokens=50)[0, len(ids):]  # only the new tokens
+
+reference = {
+    'prompt': prompt,
+    'prompt_ids': ref_idx[0],
+    'layer0_out': layer0_out[0],
+    'logits': logits,
+    'greedy_ids': greedy_ids,
+}
+torch.save(reference, '04-gpt-to-llama/reference.pt')
+
+print('\nReference data saved:')
+for name, value in reference.items():
+    print(f'  {name:12} {tuple(value.shape) if torch.is_tensor(value) else value}')
+print('  greedy text: ', sp.decode(greedy_ids.tolist()))
 
 
